@@ -4,7 +4,7 @@ set -uo pipefail   # no -e: read -t returns nonzero by design
 REPO_ROOT="${0:A:h:h}"
 PROBE="$REPO_ROOT/projects/rig-probe/rig-probe.zsh"
 AGENT="$REPO_ROOT/projects/rig-thermal-agent/rig-thermal-agent.zsh"
-GUARD="$REPO_ROOT/scripts/rig-guard"
+GUARD="$HOME/.local/bin/rig-guard"
 TIMER="$REPO_ROOT/scripts/rig-timer"
 THERMAL_NOTES="$REPO_ROOT/notes/thermal-log.md"
 LOG_FILE="${XDG_STATE_HOME:-$HOME/.local/state}/vvv-thermal.log"
