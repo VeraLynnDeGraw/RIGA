@@ -1,276 +1,234 @@
 #!/usr/bin/env zsh
+# rig-thermal-agent: read-only laptop health board. Type "manual" for help.
 
-WARN_C="${RIG_TEMP_WARN_C:-85.0}"
-CRIT_C="${RIG_TEMP_CRIT_C:-95.0}"
-INTERVAL_SEC="${RIG_TEMP_INTERVAL:-10}"
-AUTO_SAVER="${RIG_AUTO_POWER_SAVER:-1}"
-HWMON_CHIPS="${RIG_HWMON_CHIPS:-}"
-HWMON_LABELS="${RIG_HWMON_LABELS:-}"
+SYS=${RIG_SYS:-/sys}
+WARN_C=${RIG_TEMP_WARN_C:-85}
+CRIT_C=${RIG_TEMP_CRIT_C:-95}
+EVERY=${RIG_TEMP_INTERVAL:-10}
+[[ $WARN_C == <-> ]] || WARN_C=85
+[[ $CRIT_C == <-> ]] || CRIT_C=95
+[[ $EVERY == <1-> ]] || EVERY=10
+STATE=${XDG_STATE_HOME:-$HOME/.local/state}/rig-thermal-agent
+ALERTS=$STATE/alerts.log
+mkdir -p $STATE
 
-STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/rig-thermal-agent"
-ALERT_LOG="$STATE_DIR/alerts.log"
-ALERT_STATE_FILE="$STATE_DIR/in_alert_state"
-VAULT_LOG="/home/vlsa10011/rig-sensors/notes/thermal-log.md"
+val() { [[ -r $1 ]] && cat -- $1 2>/dev/null }
+line() { print -r -- "--------------------------------------------------------" }
+rank() { case $1 in FAULT) print 3;; CHECK) print 2;; UNKNOWN) print 1;; *) print 0;; esac }
 
-mkdir -p "$STATE_DIR"
+add() {  # name, reading, status
+  ROWS+=("$(printf '%-13s %-31s %s' $1 $2 $3)")
+  (( $(rank $3) > $(rank $OVERALL) )) && OVERALL=$3
+}
 
-collect_readings() {
-  local ts peak_c gpu_c line raw_mc sensor_name
-  ts="$(date '+%F %T')"
-  peak_c="0.0"
-  gpu_c=""
-  line=""
+collect() {
+  ROWS=() DETAILS=() OVERALL=OK
+  local hw f v name label peak= s b volts cap d st fans=0 bats=0
 
-  for tz in /sys/class/thermal/thermal_zone*(/N); do
-    raw_mc="$(<"$tz/temp" 2>/dev/null)"
-    [[ "$raw_mc" =~ ^-?[0-9]+$ ]] || continue
-    sensor_name="${tz:t}:$(<"$tz/type" 2>/dev/null)"
-    awk -v s="$sensor_name" -v mc="$raw_mc" -v cur_peak="$peak_c" '
-      BEGIN {
-        c = mc / 1000.0
-        peak = (c > cur_peak + 0) ? c : cur_peak
-        printf "%.1f| %s=%.1fC", peak, s, c
-      }
-    ' | {
-      IFS='|' read -r new_peak part
-      peak_c="$new_peak"
-      line="${line}${line:+, }${part# }"
-    }
-  done
-
-
-  for hw in /sys/class/hwmon/hwmon*(/N); do
-    local chip_name inp lbl_path lbl_text
-    chip_name="$(<"$hw/name" 2>/dev/null)"
-    chip_name="${chip_name:-hwmon}"
-    if [[ -n "$HWMON_CHIPS" ]] && ! [[ "$chip_name" =~ ^(${HWMON_CHIPS})$ ]]; then
-      continue
-    fi
-    for inp in "$hw"/temp*_input(N); do
-      raw_mc="$(<"$inp" 2>/dev/null)"
-      [[ "$raw_mc" =~ ^-?[0-9]+$ ]] || continue
-      lbl_path="${inp%_input}_label"
-      if [[ -r "$lbl_path" ]]; then
-        lbl_text="$(<"$lbl_path" 2>/dev/null)"
-      else
-        lbl_text="${inp:t:r}"
-      fi
-      if [[ -n "$HWMON_LABELS" ]] && ! [[ "$lbl_text" =~ (${HWMON_LABELS}) ]]; then
-        continue
-      fi
-      sensor_name="${chip_name}:${lbl_text}"
-      awk -v s="$sensor_name" -v mc="$raw_mc" -v cur_peak="$peak_c" '
-        BEGIN {
-          c = mc / 1000.0
-          peak = (c > cur_peak + 0) ? c : cur_peak
-          printf "%.1f| %s=%.1fC", peak, s, c
-        }
-      ' | {
-        IFS='|' read -r new_peak part
-        peak_c="$new_peak"
-        line="${line}${line:+, }${part# }"
-      }
+  for hw in $SYS/class/hwmon/hwmon*(N); do
+    name=$(val $hw/name)
+    for f in $hw/temp*_input(N); do
+      v=$(val $f)
+      label=$(val ${f%_input}_label)
+      [[ $v == (|-)<-> ]] || { DETAILS+=("$name ${label:-${f:t}}: unreadable"); continue }
+      (( v /= 1000 ))
+      DETAILS+=("$name ${label:-${f:t}}: $v C")
+      [[ -z $peak ]] && peak=$v
+      (( v > peak )) && peak=$v
     done
   done
-
-  if command -v nvidia-smi >/dev/null 2>&1; then
-    gpu_c="$(nvidia-smi --query-gpu=temperature.gpu --format=csv,noheader,nounits 2>/dev/null | head -n 1 | tr -d '[:space:]')"
-    if [[ "$gpu_c" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
-      awk -v g="$gpu_c" -v cur_peak="$peak_c" '
-        BEGIN {
-          peak = (g + 0 > cur_peak + 0) ? g + 0 : cur_peak
-          printf "%.1f| nvidia_gpu=%.1fC", peak, g + 0
-        }
-      ' | {
-        IFS='|' read -r new_peak part
-        peak_c="$new_peak"
-        line="${line}${line:+, }${part# }"
-      }
-    fi
-  fi
-
-  print -r -- "${ts}|${peak_c}|${line}"
-}
-
-trim_logs() {
-  local max_alerts="${RIG_MAX_ALERT_LINES:-500}"
-  local max_rows="${RIG_MAX_LOG_ROWS:-200}"
-  local tmp_file
-
-  if [[ -f "$ALERT_LOG" ]]; then
-    tmp_file="${ALERT_LOG}.tmp.$$"
-    tail -n "$max_alerts" "$ALERT_LOG" > "$tmp_file" && mv -f "$tmp_file" "$ALERT_LOG"
-  fi
-
-  if [[ -f "$VAULT_LOG" ]]; then
-    tmp_file="${VAULT_LOG}.tmp.$$"
-    {
-      head -n 3 "$VAULT_LOG"
-      tail -n +4 "$VAULT_LOG" | tail -n "$max_rows"
-    } > "$tmp_file" && mv -f "$tmp_file" "$VAULT_LOG"
-  fi
-}
-
-step_once() {
-  local write_vault_snapshot="${1:-0}"
-  local record ts peak_c details profile_now
-  record="$(collect_readings)"
-  ts="${record%%|*}"
-  local rest="${record#*|}"
-  peak_c="${rest%%|*}"
-  details="${rest#*|}"
-
-  if [[ "$write_vault_snapshot" == "1" ]]; then
-    if [[ ! -f "$VAULT_LOG" ]]; then
-      printf "# Thermal Log\n\n| Timestamp | Peak (C) | Readings |\n| :--- | :---: | :--- |\n" > "$VAULT_LOG"
-    fi
-    printf "| %s | %s | %s |\n" "$ts" "$peak_c" "$details" >> "$VAULT_LOG"
-    trim_logs
-  fi
-
-  if awk -v p="$peak_c" -v crit="$CRIT_C" 'BEGIN { exit !(p + 0 >= crit + 0) }'; then
-    print -r -- "[$ts] CRITICAL peak=${peak_c}C (>= ${CRIT_C}C) | ${details}" | tee -a "$ALERT_LOG" >&2
-    : > "$ALERT_STATE_FILE"
-    trim_logs
-    if [[ "$AUTO_SAVER" == "1" ]] && command -v powerprofilesctl >/dev/null 2>&1; then
-      profile_now="$(powerprofilesctl get 2>/dev/null)"
-      if [[ "$profile_now" != "power-saver" ]]; then
-        powerprofilesctl set power-saver 2>/dev/null && print -r -- "[$ts] Switched power profile to power-saver." >> "$ALERT_LOG"
-      fi
-    fi
-  elif awk -v p="$peak_c" -v warn="$WARN_C" 'BEGIN { exit !(p + 0 >= warn + 0) }'; then
-    print -r -- "[$ts] WARN peak=${peak_c}C (>= ${WARN_C}C) | ${details}" | tee -a "$ALERT_LOG" >&2
-    : > "$ALERT_STATE_FILE"
-    trim_logs
-    if [[ "$AUTO_SAVER" == "1" ]] && command -v powerprofilesctl >/dev/null 2>&1; then
-      profile_now="$(powerprofilesctl get 2>/dev/null)"
-      if [[ "$profile_now" != "power-saver" ]]; then
-        powerprofilesctl set power-saver 2>/dev/null && print -r -- "[$ts] Switched power profile to power-saver." >> "$ALERT_LOG"
-      fi
-    fi
+  if [[ -z $peak ]]; then add Temperature "no readings" UNKNOWN
   else
-    if [[ -f "$ALERT_STATE_FILE" ]]; then
-      rm -f "$ALERT_STATE_FILE"
-      print -r -- "[$ts] SETTLE-DOWN WARNING: peak cooled back to ${peak_c}C (< ${WARN_C}C) after thermal spike | ${details}" | tee -a "$ALERT_LOG"
-      trim_logs
-    else
-      print -r -- "[$ts] OK peak=${peak_c}C | ${details}"
-    fi
+    s=OK
+    (( peak >= WARN_C )) && s=CHECK
+    (( peak >= CRIT_C )) && s=FAULT
+    add Temperature "$peak C (highest)" $s
   fi
-}
 
-run_loop() {
-  local snap_flag="${1:-0}"
-  while true; do
-    step_once "$snap_flag"
-    sleep "$INTERVAL_SEC"
+  for b in $SYS/class/power_supply/BAT*(N); do
+    (( bats++ ))
+    volts=$(val $b/voltage_now) cap=$(val $b/capacity) st=$(val $b/status)
+    if [[ $volts == <-> ]] && (( volts == 0 )); then
+      add ${b:t} "0 V, ${st:-status unknown}" FAULT
+    elif [[ $volts != <-> || $cap != <-> ]]; then
+      add ${b:t} "incomplete data, ${st:-status unknown}" UNKNOWN
+    else
+      add ${b:t} "$cap%, $(( volts / 100000 / 10.0 )) V, $st" OK
+    fi
+  done
+  (( bats )) || add Battery "not detected" UNKNOWN
+
+  for f in $SYS/class/hwmon/hwmon*/fan*_input(N); do
+    (( fans++ ))
+    v=$(val $f)
+    label=$(val ${f%_input}_label)
+    label=${label:-${${f:t}%_input}}
+    if [[ $v != <-> ]]; then add $label "unreadable" UNKNOWN
+    elif (( v == 0 )); then add $label "0 RPM" CHECK
+    else add $label "$v RPM" OK
+    fi
+  done
+  (( fans )) || add Fans "no readings" UNKNOWN
+
+  for d in $SYS/bus/pci/devices/*(N); do
+    [[ $(val $d/vendor) == 0x10de && $(val $d/class) == 0x03* ]] || continue
+    add "NVIDIA GPU" "$(val $d/power/runtime_status) (not queried)" INFO
   done
 }
 
-show_menu_board() {
-  local cur_profile snap_live
-  cur_profile="$(powerprofilesctl get 2>/dev/null || print -r -- "n/a")"
-  snap_live="$(collect_readings)"
-  local snap_peak="${snap_live#*|}"
-  snap_peak="${snap_peak%%|*}"
-  local snap_details="${snap_live##*|}"
-
-  print ""
-  print "=================================================================="
-  print "                 RIG-THERMAL-AGENT : MENU BOARD                   "
-  print "=================================================================="
-  print -r -- "  Live Peak : ${snap_peak}C   |   Warn: ${WARN_C}C   |   Crit: ${CRIT_C}C"
-  print -r -- "  Profile   : ${cur_profile}   |   Auto-Saver: ${AUTO_SAVER}   |   Interval: ${INTERVAL_SEC}s"
-  print -r -- "  Sensors   : ${snap_details:-none}"
-  print "------------------------------------------------------------------"
-  print "  [1] Run single thermal check (once)"
-  print "  [2] Take snapshot to vVv thermal-log.md (snap)"
-  print "  [3] Start live watch loop (watch, Ctrl+C to stop)"
-  print "  [4] View recent alert log (alerts)"
-  print "  [5] View saved vVv thermal-log.md (log)"
-  print "  [6] Open Help Menu (help)"
-  print "  [7] Exit"
-  print "=================================================================="
+board() {
+  collect
+  print
+  printf '%-42s Status: %s\n' "RIG THERMAL AGENT" $OVERALL
+  line
+  print -rl -- $ROWS
+  print -r -- "Read-only: no settings are changed."
+  line
+  [[ $OVERALL == (FAULT|CHECK) ]] &&
+    print -r -- "$(date '+%F %T') $OVERALL | ${(j:; :)ROWS}" >> $ALERTS
 }
 
-show_help_menu() {
-  print ""
-  print "=================================================================="
-  print "                 RIG-THERMAL-AGENT : HELP MENU                    "
-  print "=================================================================="
-  print "  CLI COMMANDS:"
-  print "    rig-thermal-agent              Open interactive menu board"
-  print "    rig-thermal-agent menu         Open interactive menu board"
-  print "    rig-thermal-agent once         Run a single temperature check"
-  print "    rig-thermal-agent snap         Check and log row to rig-sensors/notes/thermal-log.md"
-  print "    rig-thermal-agent watch        Poll continuously every RIG_TEMP_INTERVAL sec"
-  print "    rig-thermal-agent alerts       Print last 30 lines of alerts.log"
-  print "    rig-thermal-agent log          Print last 20 lines of rig-sensors/notes/thermal-log.md"
-  print "    rig-thermal-agent help         Show this help menu"
-  print ""
-  print "  ENVIRONMENT VARIABLES:"
-  print "    RIG_TEMP_WARN_C        Warning threshold in C (default: 85.0)"
-  print "    RIG_TEMP_CRIT_C        Critical threshold in C (default: 95.0)"
-  print "    RIG_TEMP_INTERVAL      Watch poll delay in seconds (default: 10)"
-  print "    RIG_AUTO_POWER_SAVER   Set to 1 to switch to power-saver on threshold (default: 1)"
-  print ""
-  print "  PATHS:"
-  print "    Vault log : /home/vlsa10011/rig-sensors/notes/thermal-log.md"
-  print "    Alert log : ${ALERT_LOG}"
-  print "=================================================================="
+details() { collect; print -rl -- "" $DETAILS; (( $#DETAILS )) || print "No temperature sensors." }
+
+save() {
+  local out=$STATE/report-$(date +%Y%m%d-%H%M%S).txt
+  { board; details } > $out && print -r -- "Saved: $out"
 }
 
-run_menu() {
-  local choice
+watch_board() {
+  setopt localoptions localtraps
+  local stop=0
+  trap 'stop=1' INT
+  while (( ! stop )); do
+    board
+    print "Watching every ${EVERY}s. Ctrl+C to go back."
+    sleep $EVERY
+  done
+}
+
+history_view() { [[ -s $ALERTS ]] && tail -n 20 $ALERTS || print "No alerts saved yet." }
+
+chapter() {
+  case $1 in
+  1) cat <<'EOF'
+
+1. SAFETY FIRST
+Stop using the laptop if you see swelling, melted parts, smoke, or
+smell something sweet or chemical. Do not run this program first.
+If it smokes, hisses or burns: get away and call emergency services.
+An OK status does NOT prove the hardware is safe.
+EOF
+  ;;
+  2) cat <<'EOF'
+
+2. QUICK START
+Press c for one check. Read the Status at the top right.
+Press d for every temperature sensor. Press s to save a report.
+Press q to leave.
+EOF
+  ;;
+  3) cat <<'EOF'
+
+3. WARNING LIGHTS (status words)
+OK       Reading is inside the limits used here.
+UNKNOWN  Data is missing. Never treat this as OK.
+CHECK    Look into it: hot, or a fan reads 0 RPM.
+FAULT    Critical heat, or the battery reads 0 V. Stop and get help.
+INFO     Shown for information, not judged.
+The top status is the worst one: FAULT, CHECK, UNKNOWN, then OK.
+EOF
+  ;;
+  4) cat <<'EOF'
+
+4. YOUR GAUGES
+Temperature  Highest sensor. CHECK at 85 C, FAULT at 95 C by default.
+Battery      Charge, voltage and charging state reported by Linux.
+Fans         Speed in RPM. Some fans stop when cool; 0 RPM while warm
+             needs a technician. A reading can also be wrong.
+NVIDIA GPU   Power state only. It is not queried, to avoid waking it.
+             Its temperature shows only if Linux exposes a sensor.
+EOF
+  ;;
+  5) cat <<'EOF'
+
+5. CONTROLS AND COMMANDS
+Menu: c check, w watch, d sensors, s save, a alerts, h help, q quit.
+Terminal: zsh rig-thermal-agent.zsh [once|watch|details|save|alerts|manual]
+'once' exit codes: 0 OK, 1 CHECK, 2 FAULT, 3 UNKNOWN.
+EOF
+  ;;
+  6) cat <<'EOF'
+
+6. SETTINGS
+RIG_TEMP_WARN_C     CHECK temperature (default 85)
+RIG_TEMP_CRIT_C     FAULT temperature (default 95)
+RIG_TEMP_INTERVAL   Seconds between checks in watch (default 10)
+Example: RIG_TEMP_INTERVAL=30 zsh rig-thermal-agent.zsh watch
+EOF
+  ;;
+  7) cat <<'EOF'
+
+7. TROUBLESHOOTING
+"no readings"      Linux exposes no such sensor here. Status is UNKNOWN.
+"incomplete data"  The battery did not report voltage or charge.
+Battery 0 V        Shut down, unplug, take it to a technician.
+Hot, fans working  Stop heavy programs and keep vents clear.
+EOF
+  ;;
+  8) cat <<'EOF'
+
+8. RECORDS
+Reports and alerts are kept in ~/.local/state/rig-thermal-agent/
+(or under XDG_STATE_HOME). Alerts are saved on CHECK or FAULT.
+Show a technician the report plus what you saw, heard and smelled.
+EOF
+  ;;
+  *) print "No such chapter." ;;
+  esac
+}
+
+manual() {
+  local n
   while true; do
-    show_menu_board
-    vared -p "Select [1-7]: " choice
-    case "$choice" in
-      1) print ""; step_once 0 ;;
-      2) print ""; step_once 1 ;;
-      3) print ""; run_loop 0 ;;
-      4)
-        print ""
-        if [[ -f "$ALERT_LOG" ]]; then
-          tail -n 30 "$ALERT_LOG"
-        else
-          print "No alerts logged yet."
-        fi
-        ;;
-      5)
-        print ""
-        if [[ -f "$VAULT_LOG" ]]; then
-          tail -n 20 "$VAULT_LOG"
-        else
-          print "No thermal-log.md snapshot file yet."
-        fi
-        ;;
-      6) show_help_menu ;;
-      7|q|Q) break ;;
-      *) print -r -- "Invalid selection: $choice" ;;
+    print "\nOWNER'S MANUAL"
+    print "1 Safety  2 Quick start  3 Status words  4 Gauges"
+    print "5 Controls  6 Settings  7 Troubleshooting  8 Records"
+    read "n?Chapter 1-8, p=print all, b=back: " || break
+    case $n in
+      p) for n in {1..8}; do chapter $n; done ;;
+      b|q) break ;;
+      *) chapter $n ;;
     esac
   done
 }
 
-case "${1:-menu}" in
-  menu) run_menu ;;
-  once) step_once 0 ;;
-  snap) step_once 1 ;;
-  watch) run_loop 0 ;;
-  alerts)
-    if [[ -f "$ALERT_LOG" ]]; then
-      tail -n 30 "$ALERT_LOG"
-    else
-      print "No alerts logged yet."
-    fi
-    ;;
-  log)
-    if [[ -f "$VAULT_LOG" ]]; then
-      tail -n 20 "$VAULT_LOG"
-    else
-      print "No thermal-log.md snapshot file yet."
-    fi
-    ;;
-  help|-h|--help) show_help_menu ;;
-  *) print -u2 -r -- "Unknown command: $1"; show_help_menu; exit 1 ;;
+menu() {
+  local c
+  board
+  while true; do
+    print "[c] Check  [w] Watch  [d] Sensors  [s] Save"
+    print "[a] Alerts [h] Help   [q] Quit"
+    read "c?Choose: " || break
+    case $c in
+      c) board ;;
+      w) watch_board ;;
+      d) details ;;
+      s) save ;;
+      a) history_view ;;
+      h) manual ;;
+      q) break ;;
+      *) print "Unknown choice. Press h for help." ;;
+    esac
+  done
+}
+
+case ${1:-menu} in
+  menu) menu ;;
+  once) board; case $OVERALL in CHECK) exit 1;; FAULT) exit 2;; UNKNOWN) exit 3;; esac ;;
+  watch) watch_board ;;
+  details) details ;;
+  save) save ;;
+  alerts) history_view ;;
+  manual|help) manual ;;
+  *) print -u2 "Unknown command: $1. Try: manual"; exit 64 ;;
 esac
