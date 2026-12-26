@@ -98,7 +98,7 @@ gpu_row() {  # query nvidia-smi only if the GPU is already awake
   [[ $g[4] == <-> ]] && add "GPU fan" "$g[4] % (driver)" INFO
 }
 
-show_only() { collect; print; print -rl -- ${(M)ROWS:#*${~1}*}; }
+show_only() { local SMI=1; collect; print; print -rl -- ${(M)ROWS:#*${~1}*}; }
 
 board() {
   collect
@@ -197,6 +197,34 @@ coding() {
     print "Created. Next: cd ~/Projects/$name && source .venv/bin/activate"
 }
 
+code_for() { case $1 in CHECK) return 1;; FAULT) return 2;; UNKNOWN) return 3;; esac; return 0 }
+
+target() {  # one labeled part of the health check
+  collect
+  local -a hit
+  local r
+  hit=(${(M)ROWS:#*${~1}*})
+  OVERALL=OK
+  for r in $hit; do (( $(rank ${r##* }) > $(rank $OVERALL) )) && OVERALL=${r##* }; done
+  (( $#hit )) || { print "No $2 readings. Status: UNKNOWN"; return 3 }
+  print -rl -- $hit
+  print "Status: $OVERALL"
+  code_for $OVERALL
+}
+
+audit() {
+  local out=$STATE/audit-$(date +%Y%m%d-%H%M%S).txt
+  { board
+    print "\n== ALL TEMPERATURE SENSORS =="; print -rl -- $DETAILS
+    print "\n== STATS =="; stats
+    print "\n== CARDS AND DRIVES =="; storage
+    print "\n== ALERT HISTORY =="; history_view
+  } > $out
+  cat $out
+  print "\nAudit saved: $out"
+  code_for $OVERALL
+}
+
 chapter() {
   case $1 in
   1) cat <<'EOF'
@@ -245,7 +273,7 @@ EOF
 Menu: c check, w watch, d sensors, f fans, g GPU, s save,
 a alerts, h help, q quit,
 o guard, t stats, m cards/drives, r ready to code.
-Terminal: zsh rigamortis.zsh [guard|stats|storage|code|once|watch|details|save|alerts|manual]
+Terminal: zsh riga.zsh [guard|stats|storage|code|once|watch|details|save|alerts|manual]
 'once' exit codes: 0 OK, 1 CHECK, 2 FAULT, 3 UNKNOWN.
 EOF
   ;;
@@ -255,7 +283,7 @@ EOF
 RIG_TEMP_WARN_C     CHECK temperature (default 85)
 RIG_TEMP_CRIT_C     FAULT temperature (default 95)
 RIG_TEMP_INTERVAL   Seconds between checks in watch (default 10)
-Example: RIG_TEMP_INTERVAL=30 zsh rigamortis.zsh guard
+Example: RIG_TEMP_INTERVAL=30 zsh riga.zsh guard
 EOF
   ;;
   7) cat <<'EOF'
@@ -299,6 +327,50 @@ Checks for basic tools and shows how to install them. It can make a
 new folder in ~/Projects with its own Python environment (.venv).
 EOF
   ;;
+  12) cat <<'EOF'
+
+12. COMMAND INDEX
+Run from the folder that holds the program:  zsh riga.zsh COMMAND
+
+KEY  COMMAND   WHAT IT DOES                        WRITES OR CHANGES
+(none) menu    Open the menu board (default)       alert log*
+c    once      One health check                    alert log*
+w    watch     Repeat checks; Ctrl+C returns       alert log*
+d    details   Every temperature sensor            nothing
+f    (menu)    Fan readings                        nothing
+g    (menu)    NVIDIA GPU readings                 nothing
+o    guard     Cooling guard; Ctrl+C stops         stats; power profile if yes
+t    stats     Summary of guard temperatures       nothing
+m    storage   Drives, space, recent errors        nothing
+r    code      Coding checklist and new project    ~/Projects if you name one
+s    save      Save a report                       report file, alert log*
+a    alerts    Last 20 saved alerts                nothing
+h    manual    This manual (also: help)            nothing
+q    (menu)    Quit                                nothing
+
+* Only when the status is CHECK or FAULT.
+
+IN THE MANUAL: 1-12 open a chapter, p prints all, b goes back.
+EXIT CODES (once): 0 OK, 1 CHECK, 2 FAULT, 3 UNKNOWN, 64 bad command.
+
+RIGA COMMANDS (after installing the riga link):
+riga audit     Everything, saved to a file
+riga temp      Temperature only
+riga battery   Battery only
+riga fans      Fans only
+riga gpu       GPU only
+riga stats     Guard temperature summary
+riga storage   Cards and drives
+riga alerts    Alert history
+riga manual    This manual
+audit, temp, battery, fans and gpu use the same exit codes as once.
+
+CHAPTERS: 1 Safety, 2 Quick start, 3 Status words, 4 Gauges,
+5 Controls, 6 Settings, 7 Troubleshooting, 8 Records,
+9 Cooling guard, 10 Cards and drives, 11 Ready to code,
+12 Command index.
+EOF
+  ;;
   *) print "No such chapter." ;;
   esac
 }
@@ -310,9 +382,10 @@ manual() {
     print "1 Safety  2 Quick start  3 Status words  4 Gauges"
     print "5 Controls  6 Settings  7 Troubleshooting  8 Records"
     print "9 Cooling guard  10 Cards and drives  11 Ready to code"
-    read "n?Chapter 1-11, p=print all, b=back: " || break
+    print "12 COMMAND INDEX"
+    read "n?Chapter 1-12, p=print all, b=back: " || break
     case $n in
-      p) for n in {1..11}; do chapter $n; done ;;
+      p) for n in {1..12}; do chapter $n; done ;;
       b|q) break ;;
       *) chapter $n ;;
     esac
@@ -359,5 +432,10 @@ case ${1:-menu} in
   stats) stats ;;
   storage) storage ;;
   code) coding ;;
+  audit) audit ;;
+  temp) target "(Temperature|Sensors|GPU temp)" temperature ;;
+  battery) target "(BAT|Battery)" battery ;;
+  fans) target "(#i)fan" fan ;;
+  gpu) target "GPU" GPU ;;
   *) print -u2 "Unknown command: $1. Try: manual"; exit 64 ;;
 esac

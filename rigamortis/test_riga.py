@@ -1,8 +1,8 @@
-"""Run beside rigamortis.zsh: python3 -m unittest -v test_rigamortis"""
+"""Run beside riga.zsh: python3 -m unittest -v test_riga"""
 import os, subprocess, tempfile, unittest
 from pathlib import Path
 
-SCRIPT = Path(__file__).with_name("rigamortis.zsh")
+SCRIPT = Path(__file__).with_name("riga.zsh")
 HW = "class/hwmon/hwmon0/"
 BAT = "class/power_supply/BAT0/"
 GPU = "bus/pci/devices/0000:01:00.0/"
@@ -81,6 +81,21 @@ class AgentTests(unittest.TestCase):
         hot = {**GOOD, HW + "temp1_input": "90000"}
         self.run_agent(hot, cmd="guard", answer="n\n")
         self.assertEqual(self.profiles, [])
+
+    def test_battery_target_ignores_other_faults(self):
+        files = {**GOOD, HW + "fan1_input": "0"}
+        code, out, _ = self.run_agent(files, cmd="battery")
+        self.assertEqual(code, 0)
+        self.assertNotIn("fan1", out)
+        self.assertEqual(self.run_agent(files, cmd="fans")[0], 1)
+
+    def test_missing_target_is_unknown(self):
+        self.assertEqual(self.run_agent({}, cmd="fans")[0], 3)
+
+    def test_audit(self):
+        code, out, _ = self.run_agent({**GOOD, BAT + "voltage_now": "0"}, cmd="audit")
+        self.assertEqual(code, 2)
+        self.assertIn("Audit saved", out)
 
 
 if __name__ == "__main__":
